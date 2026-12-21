@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import resource
 import subprocess
@@ -26,6 +27,14 @@ class ExecResult:
             "timed_out": self.timed_out,
             "command": list(self.command),
         }
+
+
+def _decode(value):
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
 
 
 def _limits(cpu_seconds, memory_mb, max_files):
@@ -58,9 +67,12 @@ class SandboxExec:
         env_allowlist=("PATH", "LANG", "LC_ALL"),
         extra_env=None,
     ):
-        self.allowed = {Path(b).name: b for b in allowed_binaries}
+        timeout_val = float(timeout)
+        if not math.isfinite(timeout_val) or timeout_val <= 0:
+            raise ValueError("timeout must be a positive finite number")
+        self.allowed = {Path(b).name: str(b) for b in allowed_binaries if str(b).strip()}
         self.workdir = Path(workdir).resolve()
-        self.timeout = float(timeout)
+        self.timeout = timeout_val
         self.cpu_seconds = cpu_seconds
         self.memory_mb = memory_mb
         self.max_files = max_files
@@ -73,12 +85,17 @@ class SandboxExec:
         return env
 
     def validate_command(self, argv):
-        if not argv:
+        if isinstance(argv, (str, bytes)):
+            raise ValueError("argv must be a sequence of arguments, not a string")
+        args = [str(a) for a in argv]
+        if not args:
             raise ValueError("command is empty")
-        program = Path(str(argv[0])).name
-        if program not in self.allowed:
-            raise ValueError(f"binary not allowlisted: {argv[0]}")
-        return [self.allowed[program], *[str(a) for a in argv[1:]]]
+        if any("\x00" in a for a in args):
+            raise ValueError("NUL byte not allowed in command arguments")
+        program = Path(args[0]).name
+        if not program or program not in self.allowed:
+            raise ValueError(f"binary not allowlisted: {args[0]}")
+        return [self.allowed[program], *args[1:]]
 
     def run(self, argv, input_text=None):
         command = self.validate_command(argv)
@@ -98,4 +115,10 @@ class SandboxExec:
                 result.returncode, result.stdout, result.stderr, False, tuple(command)
             )
         except subprocess.TimeoutExpired as exc:
-            return ExecResult(124, exc.stdout or "", exc.stderr or "timeout", True, tuple(command))
+            return ExecResult(
+                124,
+                _decode(exc.stdout),
+                _decode(exc.stderr) or "timeout",
+                True,
+                tuple(command),
+            )
